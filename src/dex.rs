@@ -210,17 +210,23 @@ impl<'a> DexParser<'a> {
     fn get_parameter_types(&self, offset: u32) -> Result<Vec<String>, DexError> {
         let offset = offset as usize;
         let size = self.read_u32(offset, "type list size")?;
+        let items_start = offset
+            .checked_add(4)
+            .ok_or(DexError::OutOfBounds("type list items"))?;
+        let items_len = (size as usize)
+            .checked_mul(2)
+            .ok_or(DexError::OutOfBounds("type list items"))?;
+        let items_end = items_start
+            .checked_add(items_len)
+            .ok_or(DexError::OutOfBounds("type list items"))?;
+        let items = self
+            .data
+            .get(items_start..items_end)
+            .ok_or(DexError::OutOfBounds("type list items"))?;
         let mut parameters = Vec::with_capacity(size as usize);
 
-        for i in 0..size {
-            let item_offset = offset
-                .checked_add(4)
-                .and_then(|v| v.checked_add(i as usize * 2))
-                .ok_or(DexError::OutOfBounds("type item offset"))?;
-            let item = self
-                .data
-                .get(item_offset..item_offset + 2)
-                .ok_or(DexError::OutOfBounds("type item offset"))?;
+        for i in 0..size as usize {
+            let item = &items[i * 2..i * 2 + 2];
             let type_idx = u16::from_le_bytes([item[0], item[1]]) as u32;
             parameters.push(self.get_type_descriptor(type_idx)?);
         }
@@ -378,20 +384,18 @@ fn decode_mutf8(bytes: &[u8]) -> String {
 
 pub fn read_uleb128(data: &[u8], mut pos: usize) -> Result<(u32, usize), DexError> {
     let mut result = 0u32;
-    let mut shift = 0u32;
-    loop {
+    for shift in (0..=28).step_by(7) {
         let b = *data.get(pos).ok_or(DexError::InvalidUleb128)?;
         pos += 1;
-        result |= u32::from(b & 0x7f) << shift;
-        if b & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-        if shift > 28 {
+        if shift == 28 && b > 0x0f {
             return Err(DexError::InvalidUleb128);
         }
+        result |= u32::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Ok((result, pos));
+        }
     }
-    Ok((result, pos))
+    Err(DexError::InvalidUleb128)
 }
 
 pub fn format_type(type_desc: &str) -> String {
@@ -456,6 +460,35 @@ mod tests {
     #[test]
     fn uleb128_reads_multibyte_values() {
         assert_eq!(read_uleb128(&[0xe5, 0x8e, 0x26], 0).unwrap(), (624_485, 3));
+    }
+
+    #[test]
+    fn uleb128_rejects_overflowing_fifth_byte() {
+        // 5th byte may only contribute 4 bits; 0x10 would overflow u32.
+        assert!(matches!(
+            read_uleb128(&[0xff, 0xff, 0xff, 0xff, 0x10], 0),
+            Err(DexError::InvalidUleb128)
+        ));
+        assert!(matches!(
+            read_uleb128(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00], 0),
+            Err(DexError::InvalidUleb128)
+        ));
+        assert_eq!(
+            read_uleb128(&[0xff, 0xff, 0xff, 0xff, 0x0f], 0).unwrap(),
+            (u32::MAX, 5)
+        );
+    }
+
+    #[test]
+    fn malformed_type_list_size_is_rejected_before_allocation() {
+        let mut data = vec![0u8; DEX_HEADER_SIZE];
+        data[..8].copy_from_slice(b"dex\n035\0");
+        data.extend_from_slice(&0x4000_0000u32.to_le_bytes());
+        let parser = DexParser::new(&data).unwrap();
+        assert!(matches!(
+            parser.get_parameter_types(DEX_HEADER_SIZE as u32),
+            Err(DexError::OutOfBounds("type list items"))
+        ));
     }
 
     #[test]

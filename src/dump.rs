@@ -549,38 +549,37 @@ mod imp {
                 );
                 return;
             }
-            if (got as u32) < evt.size {
-                eprintln!(
-                    "[dex-fallback] partial dex 0x{begin:x}: {got}/{} bytes (pid={})",
-                    evt.size, evt.pid
-                );
-                buf.truncate(got);
-            }
             // Prefer the DEX header's file_size once a valid magic is present, so
             // the dumped length matches what tools expect even when the event
             // size was off.
-            let mut out_size = buf.len() as u32;
+            let mut want = evt.size;
             if buf.len() >= DEX_HEADER_SIZE_OFFSET && buf.starts_with(b"dex\n") {
                 if let Some(hdr_size) = le32(&buf, DEX_HEADER_FILE_SIZE_OFFSET) {
                     if (DEX_HEADER_SIZE..=MAX_DEX_FILE_SIZE).contains(&hdr_size) {
-                        if hdr_size <= buf.len() as u32 {
-                            buf.truncate(hdr_size as usize);
-                            out_size = hdr_size;
-                        } else {
-                            // Header claims more than we read; try to extend.
-                            let need = hdr_size as usize - buf.len();
-                            let (extra, extra_got) =
-                                read_remote_range(evt.pid, begin + buf.len() as u64, need as u32);
-                            if extra_got >= need {
-                                buf.extend_from_slice(&extra[..need]);
-                                out_size = hdr_size;
-                            }
-                        }
+                        want = hdr_size;
                     }
                 }
             }
+            if buf.len() < want as usize {
+                let need = want as usize - buf.len();
+                let (extra, extra_got) =
+                    read_remote_range(evt.pid, begin + buf.len() as u64, need as u32);
+                if extra_got < need {
+                    // Never publish a truncated image: a complete header with a
+                    // hole in the middle would otherwise pass header validation.
+                    eprintln!(
+                        "[dex-fallback] incomplete dex 0x{begin:x}: {}/{} bytes (pid={})",
+                        buf.len() + extra_got,
+                        want,
+                        evt.pid
+                    );
+                    return;
+                }
+                buf.extend_from_slice(&extra[..need]);
+            }
+            buf.truncate(want as usize);
             self.pending_dex.write().unwrap().remove(&(evt.pid, begin));
-            self.save_dex(Some(evt.pid), begin, out_size, buf);
+            self.save_dex(Some(evt.pid), begin, want, buf);
         }
 
         fn handle_layout_debug_event(&self, data: &[u8]) {
@@ -2301,12 +2300,11 @@ mod imp {
             return Err(std::io::Error::last_os_error()).context("process_vm_readv");
         }
         let read = read as usize;
-        if read < buf.len() {
-            eprintln!(
+        if read != buf.len() {
+            anyhow::bail!(
                 "process_vm_readv partial read: expected {}, got {read}",
                 buf.len()
             );
-            buf.truncate(read);
         }
         Ok(buf)
     }

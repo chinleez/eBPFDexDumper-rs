@@ -360,6 +360,31 @@ fn section_index_of(value: u64, secs: &[SecDesc]) -> u16 {
     0
 }
 
+fn validate_program_headers(data: &[u8], l: ElfLayout) -> Result<()> {
+    if data.len() < l.ehdr_size() {
+        anyhow::bail!("truncated ELF header");
+    }
+    let offset = l.phoff(data);
+    let mut stride = l.phentsize(data);
+    if stride == 0 {
+        stride = l.phdr_size();
+    }
+    let count = l.phnum(data);
+    if offset == 0 || count == 0 {
+        anyhow::bail!("no program headers");
+    }
+    if stride < l.phdr_size() {
+        anyhow::bail!("program header entry too small: {stride}");
+    }
+    let size = (count as u64)
+        .checked_mul(stride as u64)
+        .ok_or_else(|| anyhow::anyhow!("program header table size overflow"))?;
+    if offset > data.len() as u64 || size > data.len() as u64 - offset {
+        anyhow::bail!("program header table out of bounds");
+    }
+    Ok(())
+}
+
 /// Takes a memory image of an ELF shared object (ELF32 or ELF64, little-endian)
 /// as produced by dumping `[base,end)` from process memory (bytes live at file
 /// offset == virtual address) and returns a copy with `p_offset` normalized and
@@ -386,18 +411,13 @@ pub fn rebuild_so_sections(image: &[u8], injected: &[InjectedSym]) -> Result<Vec
         anyhow::bail!("only little-endian images supported (EI_DATA={})", data[5]);
     }
     let l = ElfLayout { is64: data[4] == 2 };
-    if data.len() < l.ehdr_size() {
-        anyhow::bail!("image smaller than ELF header");
-    }
+    validate_program_headers(&data, l)?;
 
     let phoff = l.phoff(&data);
     let mut phentsize = l.phentsize(&data);
     let phnum = l.phnum(&data);
     if phentsize == 0 {
         phentsize = l.phdr_size();
-    }
-    if phoff == 0 || phnum == 0 {
-        anyhow::bail!("no program headers");
     }
 
     // Parse program headers: normalize p_offset=p_vaddr, collect LOADs + DYNAMIC.
@@ -1142,6 +1162,10 @@ pub fn fix_one_so(so_path: &Path, out_path: &Path, injected: &[InjectedSym]) -> 
     if data[4] != 1 && data[4] != 2 {
         anyhow::bail!("unsupported EI_CLASS={} (want ELF32 or ELF64)", data[4]);
     }
+    if data[5] != 1 {
+        anyhow::bail!("only little-endian images supported (EI_DATA={})", data[5]);
+    }
+    validate_program_headers(&data, ElfLayout { is64: data[4] == 2 })?;
     let base = out_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned());
@@ -1230,6 +1254,7 @@ pub fn fix_so_directory(dir: &Path, injected: &[InjectedSym], symbols_target: &s
 
     let mut count = 0;
     let mut injected_into = 0;
+    let mut failures = Vec::new();
     for path in &so_files {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
 
@@ -1242,10 +1267,21 @@ pub fn fix_so_directory(dir: &Path, injected: &[InjectedSym], symbols_target: &s
             &[]
         };
 
+        let rel_dir = path
+            .parent()
+            .and_then(|parent| parent.strip_prefix(dir).ok())
+            .unwrap_or(Path::new(""));
         let stem = name.strip_suffix(".so").unwrap_or(&name);
-        let out_path = fix_dir.join(format!("{stem}_fix.so"));
+        let out_path = fix_dir.join(rel_dir).join(format!("{stem}_fix.so"));
+        if let Some(parent) = out_path.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                failures.push(format!("create {}: {e}", parent.display()));
+                continue;
+            }
+        }
         if let Err(e) = fix_one_so(path, &out_path, syms) {
             println!("[!] Fix failed for {}: {e}", path.display());
+            failures.push(format!("{}: {e}", path.display()));
             continue;
         }
         if !syms.is_empty() {
@@ -1256,6 +1292,13 @@ pub fn fix_so_directory(dir: &Path, injected: &[InjectedSym], symbols_target: &s
         count += 1;
     }
 
+    if !failures.is_empty() {
+        anyhow::bail!(
+            "{} .so fix failure(s): {}",
+            failures.len(),
+            failures.join("; ")
+        );
+    }
     if count == 0 {
         anyhow::bail!("no .so files found in {}", dir.display());
     }
@@ -1394,6 +1437,63 @@ mod tests {
             .filter_map(|s| elf.strtab.get_at(s.st_name))
             .any(|n| n == "Java_com_x_native");
         assert!(injected_name, "injected symbol not found in .symtab");
+    }
+
+    #[test]
+    fn validate_program_headers_rejects_truncated_and_malformed_tables() {
+        let valid = synth_elf64();
+        let l = ElfLayout { is64: true };
+        validate_program_headers(&valid, l).unwrap();
+
+        let mut truncated = valid.clone();
+        truncated.truncate(64 + 56); // room for only one of two phdrs
+        assert!(validate_program_headers(&truncated, l).is_err());
+
+        let mut small_entry = valid.clone();
+        wr_u16(&mut small_entry, 54, 8); // e_phentsize < 56
+        assert!(validate_program_headers(&small_entry, l).is_err());
+
+        let mut no_phdrs = valid.clone();
+        wr_u16(&mut no_phdrs, 56, 0); // e_phnum = 0
+        assert!(validate_program_headers(&no_phdrs, l).is_err());
+    }
+
+    #[test]
+    fn fix_one_so_rejects_big_endian_image() {
+        let mut image = synth_elf64();
+        image[5] = 2; // ELFDATA2MSB
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("be.so");
+        let output = dir.path().join("be_fix.so");
+        fs::write(&input, &image).unwrap();
+        assert!(fix_one_so(&input, &output, &[]).is_err());
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn fix_so_directory_preserves_nested_names_and_reports_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = synth_elf64();
+        for sub in ["a", "b"] {
+            let sub_dir = dir.path().join(sub);
+            fs::create_dir_all(&sub_dir).unwrap();
+            fs::write(sub_dir.join("libsame.so"), &image).unwrap();
+        }
+        fix_so_directory(dir.path(), &[], "").unwrap();
+        for sub in ["a", "b"] {
+            assert!(dir
+                .path()
+                .join("fix")
+                .join(sub)
+                .join("libsame_fix.so")
+                .exists());
+        }
+
+        let bad_dir = tempfile::tempdir().unwrap();
+        fs::write(bad_dir.path().join("good.so"), &image).unwrap();
+        fs::write(bad_dir.path().join("bad.so"), b"broken").unwrap();
+        assert!(fix_so_directory(bad_dir.path(), &[], "").is_err());
+        assert!(bad_dir.path().join("fix").join("good_fix.so").exists());
     }
 
     // --- synthetic ELF64 builder --------------------------------------------
